@@ -269,7 +269,7 @@ callback 则携带 tag 地址进入尾部，先 clean，再 barrier，最后经 
 
 下表偏移均相对 ATF 数据起点，不是整个分区的绝对文件偏移。
 
-| 用途 | yunluo ATF 偏移 | peral ATF 偏移 | xaga ATF 偏移 | 新指令字 |
+| 用途 | yunluo ATF 偏移 | peral ATF 偏移 | xaga / rubens ATF 偏移 | 新指令字 |
 |---|---|---|---|---|
 | 正确 LK 入口 | `0x12914` | `0x1a8a8` | `0x1ad9c` | `D2AA1E08` |
 | AArch64 内核 SPSR | `0x47ac` | `0x65fc` | `0x64a4` | `5280792C` |
@@ -277,7 +277,7 @@ callback 则携带 tag 地址进入尾部，先 clean，再 barrier，最后经 
 | getter 提前返回 | `0xac80` | `0xe190` | `0xe5fc` | `D65F03C0` |
 | callback flags=1 | `0xa578` | `0xdaa8` | `0xdf14` | `52800028` |
 | 写共享 flags | `0xa580` | `0xdab0` | `0xdf1c` | `B9000008` |
-| 跳转清理尾部 | `0xa588` | `0xdab8` | `0xdf24` | yunluo `140001BF`，peral/xaga `140001B7` |
+| 跳转清理尾部 | `0xa588` | `0xdab8` | `0xdf24` | yunluo `140001BF`，peral/xaga/rubens `140001B7` |
 | clean tag cache line | `0xac84` | `0xe194` | `0xe600` | `D50B7A20` |
 | barrier | `0xac88` | `0xe198` | `0xe604` | `D5033F9F` |
 | 尾部返回零 | `0xac8c` | `0xe19c` | `0xe608` | `17FFFFFC` |
@@ -292,7 +292,7 @@ ATF 数据长度不变，没有附加独立 payload；签名后成品整体增�
 
 - yunluo：ATF 数据偏移 `0x1295c`。
 - peral：ATF 数据偏移 `0x1a8f0`。
-- xaga：ATF 数据偏移 `0x1ade4`。
+- xaga / rubens：ATF 数据偏移 `0x1ade4`。
 
 <a id="profiles"></a>
 ## 6. 地址与配置字段
@@ -341,6 +341,11 @@ xaga tee:
 bd4b13a7f75deb8decc401f30206894f60dab50c79f3200d34433480191a97ac
 xaga LK:
 03856964ce672ef604fec34a701c6c687c0d296b6187f771e3647fac4dee9ef1
+
+rubens tee:
+da3ce5fb5675686be7c0dd9fbe401c4d7e9e0585797f46cd4c9a1ff8fd54cf80
+rubens LK:
+daadad7de07a27f29899879c7d963de6fe5e6ed01cd865acea758a2fbc4ab04c
 ```
 
 重命名文件不影响匹配；同机型的另一个固件版本、旧签名成品或已打过其他补丁的 LK 通常不匹配。
@@ -417,6 +422,17 @@ xaga 的 `lk_gate`、`lk_skip`、`lk_elcheck`、`lk_illegal` 与 peral 数值相
 
 ATF 基址 `0x48200000`、LK 基址 `0x50f00000`、共享 tag 基址 `0x48600000` 与现有模型一致：
 xaga ATF 数据区内有 640 个落在 `0x482` 页的绝对指针，LK 内有 1300 个 `0xffff000050f...` 指针。
+
+### 6.5 rubens (`rubens_vcp_prot_tab`, Redmi K50) 定位结果
+
+rubens 的 ATF 数据长度为 `0x46190`、LK 数据长度为 `0xbb4a8`。经独立反汇编与指令签名定位，
+其基础 ATF 与 LK 的交接及回归边界偏移与 xaga 一致，均已通过 `--profile rubens_vcp_prot_tab --check-only` 的回归（含负例）。
+rubens ATF 数据区内有 640 个落在 `0x482` 页的绝对指针，LK 内有 1285 个 `0xffff000050f...` 指针。
+
+此外，`rubens_vcp_prot_tab` 在基础 NoGZ 交接之上额外包含两组 `MTK_SIP_KERNEL_VCP_CONTROL (0xC200052C)` 运行期补丁（用于配合 NoGZ 内核打通 VCP 编解码器）：
+
+- **`op1`（`vcp_mpu_hook` = `0x290e4`，`vcp_mpu_cave` = `0x2b0c0`，共 21 条补丁槽位）**：在 `op1` 运行期配置 EMI MPU region 39，覆盖 `vcp_shm_start..vcp_shm_end`（`0x81000000..0x813FFFFF`）并对全部 256 个 AID 赋予 RW 权限。
+- **`op4`（`vcp_sync_hook` = `0x28f34`，`vcp_sync_cave` = `0x2b1b0`，共 51 条补丁槽位）**：新增 `op4` 子功能，在 `x1[63] == 0` 时写入 `bank1` 受保护 L1 页表窗口 `0x7CE00000`，在 `x1[63] == 1` 时分配并维护 EL3 映射的 16 MiB L2 页表池 `0x7D000000`（`NS_TABLE=0`）并执行 `clean_dcache_range`（TLB 刷新由内核随后执行的 `bank0` 全局 TLB flush 完成，实机已验证无需再在 `vcp_sync_cave` 内重复刷 `bank1`；`op <= 3` 透传回 `hook + 4`，`op > 4` 跳转至 `0x482290c0`）。
 
 <a id="usage"></a>
 ## 7. 运行方法
@@ -520,7 +536,7 @@ preloader 不按 profile 固定哈希选择模式，但会记录并检查本次�
 
 | 参数 | 必需条件 | 说明 |
 |---|---|---|
-| `--profile` | 始终 | 当前为 `yunluo`、`peral` 或 `xaga` |
+| `--profile` | 始终 | 当前为 `yunluo`、`peral`、`xaga` 或 `rubens_vcp_prot_tab` |
 | `--tee` | 始终 | 原始 tee.img 路径 |
 | `--lk` | 始终 | 匹配 profile 的原始 LK 路径，仅用于读取测试 |
 | `--preloader` | 普通构建 | 对应 preloader，仅用于模式检测与哈希记录 |
@@ -768,7 +784,7 @@ SHA-256：
 <a id="adaptation"></a>
 ## 12. 新版本适配
 
-当前 CLI 的 `--profile` choices 为 `yunluo`、`peral` 和 `xaga`。
+当前 CLI 的 `--profile` choices 为 `yunluo`、`peral`、`xaga` 和 `rubens_vcp_prot_tab`。
 新增 JSON 项本身不足以完成支持，也不能仅更新哈希；需要重新审计代码、布局和测试。
 
 适配前读 [未知版本与排错](../references/adaptation.md)，重点包括：

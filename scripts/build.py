@@ -58,9 +58,35 @@ def branch(src, dst):
     return 0x14000000 | (((dst - src) // 4) & 0x3FFFFFF)
 
 
+def blink(src, dst):
+    require((dst - src) % 4 == 0 and -(1 << 27) <= dst - src < (1 << 27), "Branch out of range")
+    return 0x94000000 | (((dst - src) // 4) & 0x3FFFFFF)
+
+
+def cbranch(src, dst, cond):
+    require((dst - src) % 4 == 0 and -(1 << 21) <= dst - src < (1 << 21), "Branch out of range")
+    return 0x54000000 | ((((dst - src) // 4) & 0x7FFFF) << 5) | cond
+
+
+def movz(rd, imm16, hw=0, word=True):
+    return (0x52800000 if word else 0xD2800000) | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd
+
+
+def adrp(rd, src, page):
+    require((page & 0xFFF) == 0, "ADRP target must be 4 KiB aligned")
+    delta = (page >> 12) - (src >> 12)
+    require(-(1 << 20) <= delta < (1 << 20), "ADRP target out of range")
+    imm = delta & 0x1FFFFF
+    return 0x90000000 | ((imm & 3) << 29) | ((imm >> 2) << 5) | rd
+
+
+def movk(rd, imm16, hw=1, word=True):
+    return (0x72800000 if word else 0xF2800000) | (hw << 21) | ((imm16 & 0xFFFF) << 5) | rd
+
+
 def patches(p):
     g, c = p["getter"], p["callback"]
-    return [
+    result = [
         (p["pc_patch"], 0xF9400828, 0xD2A00000 | (0x50F0 << 5) | 8),
         (p["kernel_patch"], 0x1A8C01AC, 0x5280792C),
         (g, p["getter_before"][0], 0x52800000),
@@ -72,6 +98,102 @@ def patches(p):
         (g + 12, 0x12000100, 0xD5033F9F),
         (g + 16, 0xD65F03C0, branch(g + 16, g)),
     ]
+    if "vcp_mpu_cave" in p:
+        # Hook MTK_SIP_KERNEL_VCP_CONTROL (0xC200052C) op1 at 0x482290e4 in EL3
+        # runtime context to program EMI MPU region 39 (0x81000000..0x813FFFFF,
+        # 256 AIDs RW). Page-table writes for bank1 are handled dynamically by op4.
+        hook, cave = p["vcp_mpu_hook"], p["vcp_mpu_cave"]
+        pt_region = 39
+        start = (p["vcp_shm_start"] - 0x40000000) >> 12
+        end = (p["vcp_shm_end"] - 0x40000000) >> 12
+        mpu_words = [
+            0xA9BE7BFD,                                    # stp x29, x30, [sp, #-32]!
+            0xA90153F3,                                    # stp x19, x20, [sp, #16]
+            movz(0, start & 0xFFFF, word=False),
+            movk(0, start >> 16, word=False),
+            movz(1, end & 0xFFFF, word=False),
+            movk(1, end >> 16, word=False),
+            movz(2, pt_region),
+            blink(A + cave + 0x1C, A + 0x1F3F8),           # bl emi_mpu_set_region
+            movz(19, 0),                                   # mov w19, #0 (aid)
+            0x2A1303E0,                                    # mov w0, w19
+            movz(1, pt_region),
+            movz(2, 3),                                    # RW
+            blink(A + cave + 0x30, A + 0x2258),            # bl emi_mpu_set_aid_perm
+            0x11000673,                                    # add w19, w19, #1
+            0x7104027F,                                    # cmp w19, #256
+            cbranch(A + cave + 0x3C, A + cave + 0x24, 1),  # b.ne loop
+            0xA94153F3,                                    # ldp x19, x20, [sp, #16]
+            0xA8C27BFD,                                    # ldp x29, x30, [sp], #32
+            adrp(8, A + cave + 0x48, A + 0x5B000),         # adrp x8, 0x4825b000
+            branch(A + cave + 0x4C, A + hook + 4),         # b back
+        ]
+        result += [(hook, 0xD0000188, branch(A + hook, A + cave))]
+        result += [(cave + 4 * i, 0, word) for i, word in enumerate(mpu_words)]
+    if "vcp_sync_cave" in p:
+        # Approach 2 (v13): add op4 to MTK_SIP_KERNEL_VCP_CONTROL (0xC200052C)
+        # x1[63] == 0: L1 write: x1[45:32]=l1_idx, x1[31:0]=l1_val -> 0x7CE00000+idx*4
+        # x1[63] == 1: L2 write: x1[53:46]=l2_idx, x1[45:32]=l1_idx, x1[31:0]=l2_pte
+        #   -> L2 table at 0x7D000000 + (l1_idx << 10) (16MB pool, EL3-mapped).
+        hook, cave = p["vcp_sync_hook"], p["vcp_sync_cave"]
+        sync_words = [
+            cbranch(A + cave + 0x00, A + hook + 4, 9),     # 0x00: b.ls 0x48228f38 (op <= 3)
+            0x7100107F,                                    # 0x04: cmp w3, #4
+            cbranch(A + cave + 0x08, A + 0x290C0, 1),      # 0x08: b.ne 0x482290c0 (op > 4)
+            0xA9BE53F3,                                    # 0x0C: stp x19, x20, [sp, #-32]!
+            0xA9015BF5,                                    # 0x10: stp x21, x22, [sp, #16]
+            0xD360B433,                                    # 0x14: ubfx x19, x1, #32, #14 (l1_idx)
+            0x2A0103F4,                                    # 0x18: mov w20, w1 (val)
+            movz(10, 0x7CE0, hw=1, word=False),            # 0x1C: movz x10, #0x7CE0, lsl #16
+            0x8B130955,                                    # 0x20: add x21, x10, x19, lsl #2 (l1_ptr)
+            0xB7F800C1,                                    # 0x24: tbnz x1, #63, l2_path (+0x18 -> 0x3C)
+            0xB90002B4,                                    # 0x28: str w20, [x21]
+            0xAA1503E0,                                    # 0x2C: mov x0, x21
+            movz(1, 4, word=False),                        # 0x30: mov x1, #4
+            blink(A + cave + 0x34, A + 0x5600),            # 0x34: bl clean_dcache_range
+            branch(A + cave + 0x38, A + cave + 0xBC),      # 0x38: b tlb_inv
+            # l2_path (0x3C):
+            0xD36ED429,                                    # 0x3C: ubfx x9, x1, #46, #8 (l2_idx)
+            0xD360AC2B,                                    # 0x40: ubfx x11, x1, #32, #12 (l1_idx & 0xFFF)
+            movz(10, 0x7D00, hw=1, word=False),            # 0x44: movz x10, #0x7D00, lsl #16
+            0x8B0B3156,                                    # 0x48: add x22, x10, x11, lsl #12 (4KB-aligned l2_tbl)
+            0x8B090AD3,                                    # 0x4C: add x19, x22, x9, lsl #2 (l2_entry)
+            0x320002CB,                                    # 0x50: orr w11, w22, #1 (expected_l1, NS_TABLE=0)
+            0xB94002AC,                                    # 0x54: ldr w12, [x21]
+            0x6B0B019F,                                    # 0x58: cmp w12, w11
+            cbranch(A + cave + 0x5C, A + cave + 0xAC, 0),  # 0x5C: b.eq l2_fast
+            0xB90002BF,                                    # 0x60: str wzr, [x21] (clear L1 first)
+            0xAA1503E0,                                    # 0x64: mov x0, x21
+            movz(1, 4, word=False),                        # 0x68: mov x1, #4
+            blink(A + cave + 0x6C, A + 0x5600),            # 0x6C: bl clean_dcache_range
+            0xAA1603E0,                                    # 0x70: mov x0, x22
+            movz(12, 0x400),                               # 0x74: mov w12, #0x400
+            0xF800841F,                                    # 0x78: zero_loop: str xzr, [x0], #8
+            0x5100218C,                                    # 0x7C: sub w12, w12, #8
+            0x35FFFFCC,                                    # 0x80: cbnz w12, zero_loop
+            0xB9000274,                                    # 0x84: str w20, [x19]
+            0xAA1603E0,                                    # 0x88: mov x0, x22
+            movz(1, 0x400, word=False),                    # 0x8C: mov x1, #0x400
+            blink(A + cave + 0x90, A + 0x5600),            # 0x90: bl clean_dcache_range
+            0x320002CB,                                    # 0x94: orr w11, w22, #1 (NS_TABLE=0)
+            0xB90002AB,                                    # 0x98: str w11, [x21]
+            0xAA1503E0,                                    # 0x9C: mov x0, x21
+            movz(1, 4, word=False),                        # 0xA0: mov x1, #4
+            blink(A + cave + 0xA4, A + 0x5600),            # 0xA4: bl clean_dcache_range
+            branch(A + cave + 0xA8, A + cave + 0xBC),      # 0xA8: b tlb_inv
+            # l2_fast (0xAC):
+            0xB9000274,                                    # 0xAC: str w20, [x19]
+            0xAA1303E0,                                    # 0xB0: mov x0, x19
+            movz(1, 4, word=False),                        # 0xB4: mov x1, #4
+            blink(A + cave + 0xB8, A + 0x5600),            # 0xB8: bl clean_dcache_range
+            # epilogue (0xBC): TLB invalidation is handled by kernel bank0 flush
+            0xA9415BF5,                                    # 0xBC: ldp x21, x22, [sp, #16]
+            0xA8C253F3,                                    # 0xC0: ldp x19, x20, [sp], #32
+            branch(A + cave + 0xC4, A + 0x291F8),          # 0xC4: b 0x482291f8 (ret 0)
+        ]
+        result += [(hook, 0x54000C68, branch(A + hook, A + cave))]
+        result += [(cave + 4 * i, 0, word) for i, word in enumerate(sync_words)]
+    return result
 
 
 def patch(data, p, base=0):
@@ -285,6 +407,13 @@ def cert_mode_flags(status):
     raise ValueError(f"Certificate mode is not conclusive: {status}; manual analysis required")
 
 
+def sign_all_flag(tools):
+    text = (tools / "sign_mtk_cert.py").read_text(encoding="utf-8", errors="ignore")
+    if "add_argument" in text and "--all" not in text:
+        return []
+    return ["--all"]
+
+
 def detect_signing_mode(preloader, output_dir):
     require(preloader.stat().st_size <= 32 * 1024 * 1024, "Preloader exceeds detector size limit")
     original_hash = sha(preloader.read_bytes())
@@ -306,7 +435,8 @@ def detect_signing_mode(preloader, output_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=["yunluo", "peral", "xaga"], required=True)
+    parser.add_argument("--profile", choices=["yunluo", "peral", "xaga",
+                                              "rubens_vcp_prot_tab"], required=True)
     parser.add_argument("--tee", type=Path, required=True)
     parser.add_argument("--lk", type=Path, required=True)
     parser.add_argument("--preloader", type=Path, help="matching preloader; required when signing")
@@ -350,8 +480,13 @@ def main():
     require(sha(args.preloader.read_bytes()) == detection["sha256"], "Preloader changed")
     instructions = []
     for off, _, _ in patches(p):
-        ins = next(MD.disasm(signed["atf"][off:off + 4], A + off))
-        instructions.append(f"{ins.address:#x}: {ins.bytes.hex()} {ins.mnemonic} {ins.op_str}")
+        word = signed["atf"][off:off + 4]
+        ins = next(MD.disasm(word, A + off), None)
+        if ins is not None:
+            instructions.append(f"{ins.address:#x}: {ins.bytes.hex()} {ins.mnemonic} {ins.op_str}")
+        else:
+            val = struct.unpack_from("<I", word)[0]
+            instructions.append(f"{A + off:#x}: {word.hex()} .word {val:#010x}")
     (args.out_dir / "disassembly.txt").write_text("\n".join(instructions), encoding="utf-8")
     report = {
         "profile": args.profile, "input_tee_sha256": sha(source), "input_lk_sha256": sha(source_lk),
