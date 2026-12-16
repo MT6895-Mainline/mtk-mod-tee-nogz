@@ -350,6 +350,7 @@ daadad7de07a27f29899879c7d963de6fe5e6ed01cd865acea758a2fbc4ab04c
 
 重命名文件不影响匹配；同机型的另一个固件版本、旧签名成品或已打过其他补丁的 LK 通常不匹配。
 不得为了通过检查，直接将 profile 哈希替换成手头文件的哈希。
+`xaga_vcp_prot_tab` 与 `xaga` 使用相同的原始 TEE/LK 哈希，只是额外包含 VCP 运行期补丁。
 
 ### 6.3 profile 字段
 
@@ -376,6 +377,7 @@ daadad7de07a27f29899879c7d963de6fe5e6ed01cd865acea758a2fbc4ab04c
 | `lk_gate`、`lk_skip` | LK 内核交接前 GZ gate 和禁用时的跳转目标 |
 | `lk_stack`、`lk_elcheck` | LK 早期栈设置和 CurrentEL 检查范围 |
 | `lk_illegal` | 已定位非法读取的记录字段；当前通用脚本并不直接使用此字段判定 |
+| `vcp_pt_l1_base`、`vcp_pt_l2_base` | VCP `op4` 写入 `bank1` 受保护 L1 页表与 EL3 L2 页表池的基址；必须按机型 DTS 的 `platform_mtksmmu_protpgd` 预留窗口设置 |
 
 关键数据位置对照：
 
@@ -432,7 +434,31 @@ rubens ATF 数据区内有 640 个落在 `0x482` 页的绝对指针，LK 内有 
 此外，`rubens_vcp_prot_tab` 在基础 NoGZ 交接之上额外包含两组 `MTK_SIP_KERNEL_VCP_CONTROL (0xC200052C)` 运行期补丁（用于配合 NoGZ 内核打通 VCP 编解码器）：
 
 - **`op1`（`vcp_mpu_hook` = `0x290e4`，`vcp_mpu_cave` = `0x2b0c0`，共 21 条补丁槽位）**：在 `op1` 运行期配置 EMI MPU region 39，覆盖 `vcp_shm_start..vcp_shm_end`（`0x81000000..0x813FFFFF`）并对全部 256 个 AID 赋予 RW 权限。
-- **`op4`（`vcp_sync_hook` = `0x28f34`，`vcp_sync_cave` = `0x2b1b0`，共 51 条补丁槽位）**：新增 `op4` 子功能，在 `x1[63] == 0` 时写入 `bank1` 受保护 L1 页表窗口 `0x7CE00000`，在 `x1[63] == 1` 时分配并维护 EL3 映射的 16 MiB L2 页表池 `0x7D000000`（`NS_TABLE=0`）并执行 `clean_dcache_range`（TLB 刷新由内核随后执行的 `bank0` 全局 TLB flush 完成，实机已验证无需再在 `vcp_sync_cave` 内重复刷 `bank1`；`op <= 3` 透传回 `hook + 4`，`op > 4` 跳转至 `0x482290c0`）。
+- **`op4`（`vcp_sync_hook` = `0x28f34`，`vcp_sync_cave` = `0x2b1b0`，共 51 条补丁槽位）**：新增 `op4` 子功能，在 `x1[63] == 0` 时写入 `bank1` 受保护 L1 页表窗口（rubens：`vcp_pt_l1_base = 0x7CE00000`），在 `x1[63] == 1` 时分配并维护 EL3 映射的 16 MiB L2 页表池（rubens：`vcp_pt_l2_base = 0x7D000000`，`NS_TABLE=0`）并执行 `clean_dcache_range`（TLB 刷新由内核随后执行的 `bank0` 全局 TLB flush 完成，实机已验证无需再在 `vcp_sync_cave` 内重复刷 `bank1`；`op <= 3` 透传回 `hook + 4`，`op > 4` 跳转至 `0x482290c0`）。
+
+### 6.6 xaga VCP (`xaga_vcp_prot_tab`, Redmi Note 11T Pro) 定位结果
+
+`xaga_vcp_prot_tab` 面向与 `xaga` 相同的原版 TEE/LK，在基础 NoGZ 交接之外加入与
+`rubens_vcp_prot_tab` 相同的两组 `MTK_SIP_KERNEL_VCP_CONTROL (0xC200052C)` 运行期补丁：
+
+- **`op1`（`vcp_mpu_hook` = `0x290e4`，`vcp_mpu_cave` = `0x2b0c0`）**：xaga ATF 在 `0x290e4`
+  为 `adrp x8,#0x4825b000` 的 `op1` 处理入口，cave 区为全零填充，配置 EMI MPU region 39
+  覆盖 `0x81000000..0x813FFFFF` 并对全部 256 个 AID 赋予 RW 权限。
+- **`op4`（`vcp_sync_hook` = `0x28f34`，`vcp_sync_cave` = `0x2b1b0`）**：xaga ATF 在 `0x28f34`
+  原为 `cmp w3,#3` 后的 `b.hi 0x482290c0`，cave 区为全零填充；替换为首条 `b.ls` 透传
+  (`op <= 3`)、`op == 4` 执行 `bank1` 页表同步、`op > 4` 仍跳回 `0x482290c0`。
+  xaga 的 `platform_mtksmmu_protpgd`（`mblock-14-platform_mtksmmu_protpgd`）位于
+  `0x7D000000..0x7F1FFFFF`，与 rubens 的 `0x7CE00000` 相差 2 MiB；ATF
+  `mtk_iommu_init_protect_pt_mem` 按 DTS 预留窗口映射 64 KiB L1 页表及紧随其后的
+  16 MiB L2 池，因此 xaga 必须使用 `vcp_pt_l1_base = 0x7D000000`、
+  `vcp_pt_l2_base = 0x7D200000`，不能沿用 rubens 的 `0x7CE00000`/`0x7D000000`。
+
+  此前若沿用 rubens 地址，`op4` 会写到 xaga 未用于 `bank1` 的内存，内核侧映射完成后
+  `1e811000.iommu` 仍会在 `0x15fb03000` 等 IOVA 上以 `pa=0x0` 报 translation fault。
+
+以上偏移由独立反汇编 xaga ATF 校验原指令与空 cave 得到，未直接套用 rubens 结果；
+`--profile xaga_vcp_prot_tab --check-only` 通过 14 条基础回归及新增 VCP 单测。
+仍需配合内核/DTS 的 `vcp_shm` 保留与 `&vcp` 属性（见各机型 DTS）使用。
 
 <a id="usage"></a>
 ## 7. 运行方法
@@ -480,6 +506,13 @@ xaga：
 ```powershell
 $inputDir = Join-Path $HOME 'private-firmware\xaga'
 .\.venv\Scripts\python.exe scripts/build.py --profile xaga --tee "$inputDir\tee.img" --lk "$inputDir\lk.img" --check-only
+```
+
+带 VCP 补丁的 xaga 输入与上面相同，只更换 profile：
+
+```powershell
+$inputDir = Join-Path $HOME 'private-firmware\xaga'
+.\.venv\Scripts\python.exe scripts/build.py --profile xaga_vcp_prot_tab --tee "$inputDir\tee.img" --lk "$inputDir\lk.img" --check-only
 ```
 
 `--check-only` 仍会检查 TEE/LK 身份、在内存中构造补丁并执行回归。
@@ -536,7 +569,7 @@ preloader 不按 profile 固定哈希选择模式，但会记录并检查本次�
 
 | 参数 | 必需条件 | 说明 |
 |---|---|---|
-| `--profile` | 始终 | 当前为 `yunluo`、`peral`、`xaga` 或 `rubens_vcp_prot_tab` |
+| `--profile` | 始终 | 当前为 `yunluo`、`peral`、`xaga`、`xaga_vcp_prot_tab` 或 `rubens_vcp_prot_tab` |
 | `--tee` | 始终 | 原始 tee.img 路径 |
 | `--lk` | 始终 | 匹配 profile 的原始 LK 路径，仅用于读取测试 |
 | `--preloader` | 普通构建 | 对应 preloader，仅用于模式检测与哈希记录 |
@@ -784,7 +817,7 @@ SHA-256：
 <a id="adaptation"></a>
 ## 12. 新版本适配
 
-当前 CLI 的 `--profile` choices 为 `yunluo`、`peral`、`xaga` 和 `rubens_vcp_prot_tab`。
+当前 CLI 的 `--profile` choices 为 `yunluo`、`peral`、`xaga`、`xaga_vcp_prot_tab` 和 `rubens_vcp_prot_tab`。
 新增 JSON 项本身不足以完成支持，也不能仅更新哈希；需要重新审计代码、布局和测试。
 
 适配前读 [未知版本与排错](../references/adaptation.md)，重点包括：

@@ -132,10 +132,14 @@ def patches(p):
         result += [(cave + 4 * i, 0, word) for i, word in enumerate(mpu_words)]
     if "vcp_sync_cave" in p:
         # Approach 2 (v13): add op4 to MTK_SIP_KERNEL_VCP_CONTROL (0xC200052C)
-        # x1[63] == 0: L1 write: x1[45:32]=l1_idx, x1[31:0]=l1_val -> 0x7CE00000+idx*4
+        # x1[63] == 0: L1 write: x1[45:32]=l1_idx, x1[31:0]=l1_val -> l1_base+idx*4
         # x1[63] == 1: L2 write: x1[53:46]=l2_idx, x1[45:32]=l1_idx, x1[31:0]=l2_pte
-        #   -> L2 table at 0x7D000000 + (l1_idx << 10) (16MB pool, EL3-mapped).
+        #   -> L2 table at l2_base + (l1_idx << 12) (16MB pool, EL3-mapped).
         hook, cave = p["vcp_sync_hook"], p["vcp_sync_cave"]
+        l1_base, l2_base = p["vcp_pt_l1_base"], p["vcp_pt_l2_base"]
+        require(l1_base & 0xFFFF == 0 and l2_base & 0xFFFF == 0 and
+                l1_base <= 0xFFFF0000 and l2_base <= 0xFFFF0000,
+                "VCP page-table bases must be 64 KiB aligned 32-bit addresses")
         sync_words = [
             cbranch(A + cave + 0x00, A + hook + 4, 9),     # 0x00: b.ls 0x48228f38 (op <= 3)
             0x7100107F,                                    # 0x04: cmp w3, #4
@@ -144,7 +148,7 @@ def patches(p):
             0xA9015BF5,                                    # 0x10: stp x21, x22, [sp, #16]
             0xD360B433,                                    # 0x14: ubfx x19, x1, #32, #14 (l1_idx)
             0x2A0103F4,                                    # 0x18: mov w20, w1 (val)
-            movz(10, 0x7CE0, hw=1, word=False),            # 0x1C: movz x10, #0x7CE0, lsl #16
+            movz(10, l1_base >> 16, hw=1, word=False),     # 0x1C: movz x10, #<l1_base>, lsl #16
             0x8B130955,                                    # 0x20: add x21, x10, x19, lsl #2 (l1_ptr)
             0xB7F800C1,                                    # 0x24: tbnz x1, #63, l2_path (+0x18 -> 0x3C)
             0xB90002B4,                                    # 0x28: str w20, [x21]
@@ -155,7 +159,7 @@ def patches(p):
             # l2_path (0x3C):
             0xD36ED429,                                    # 0x3C: ubfx x9, x1, #46, #8 (l2_idx)
             0xD360AC2B,                                    # 0x40: ubfx x11, x1, #32, #12 (l1_idx & 0xFFF)
-            movz(10, 0x7D00, hw=1, word=False),            # 0x44: movz x10, #0x7D00, lsl #16
+            movz(10, l2_base >> 16, hw=1, word=False),     # 0x44: movz x10, #<l2_base>, lsl #16
             0x8B0B3156,                                    # 0x48: add x22, x10, x11, lsl #12 (4KB-aligned l2_tbl)
             0x8B090AD3,                                    # 0x4C: add x19, x22, x9, lsl #2 (l2_entry)
             0x320002CB,                                    # 0x50: orr w11, w22, #1 (expected_l1, NS_TABLE=0)
@@ -436,6 +440,7 @@ def detect_signing_mode(preloader, output_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=["yunluo", "peral", "xaga",
+                                              "xaga_vcp_prot_tab",
                                               "rubens_vcp_prot_tab"], required=True)
     parser.add_argument("--tee", type=Path, required=True)
     parser.add_argument("--lk", type=Path, required=True)

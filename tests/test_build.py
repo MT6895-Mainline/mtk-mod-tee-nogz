@@ -65,7 +65,8 @@ class ContainerTests(unittest.TestCase):
 
 class PatchTests(unittest.TestCase):
     def test_scope_length_and_original_unchanged(self):
-        for name in ("yunluo", "peral", "xaga", "rubens_vcp_prot_tab"):
+        for name in ("yunluo", "peral", "xaga", "xaga_vcp_prot_tab",
+                     "rubens_vcp_prot_tab"):
             with self.subTest(profile=name):
                 p = build.load_profile(name)
                 original = synthetic_atf(p)
@@ -116,47 +117,51 @@ class PatchTests(unittest.TestCase):
 
 class VcpMpuTests(unittest.TestCase):
     def test_op1_cave_sets_emi_mpu_region39(self):
-        p = build.load_profile("rubens_vcp_prot_tab")
-        data = bytearray(build.patch(synthetic_atf(p), p))
-        for stub in (0x1F3F8, 0x2258):
-            struct.pack_into("<I", data, stub, 0xD65F03C0)   # ret
-        m = build.Machine(bytes(data), b"", p)
-        mpu_calls = []
-        m.uc.hook_add(build.U.UC_HOOK_CODE,
-                      lambda uc, pc, size, _: mpu_calls.append((m.x(0), m.x(1), m.x(2)))
-                      if pc in (build.A + 0x1F3F8, build.A + 0x2258) else None)
-        cave, back = build.A + p["vcp_mpu_cave"], build.A + p["vcp_mpu_hook"] + 4
-        m.uc.reg_write(build.R.UC_ARM64_REG_SP, build.STACK + 0x10000)
-        m.x(19, 0xCAFEBABE)
-        m.x(29, 0x11223344)
-        m.x(30, build.STOP)
-        done = m.run(cave, [(cave, cave + 0x50),
-                            (build.A + 0x1F3F8, build.A + 0x1F3FC),
-                            (build.A + 0x2258, build.A + 0x225C)],
-                     stops={back}, budget=50000)
-        self.assertEqual(done, back)
-        self.assertEqual(m.uc.reg_read(build.R.UC_ARM64_REG_SP), build.STACK + 0x10000)
-        self.assertEqual(m.x(19), 0xCAFEBABE)
-        self.assertEqual(m.x(29), 0x11223344)
-        self.assertEqual(m.x(30), build.STOP)
-        self.assertEqual(m.x(8), build.A + 0x5B000)
-        start = (p["vcp_shm_start"] - 0x40000000) >> 12
-        end = (p["vcp_shm_end"] - 0x40000000) >> 12
-        self.assertEqual(mpu_calls[0], (start, end, 39))
-        self.assertEqual(mpu_calls[1:257], [(aid, 39, 3) for aid in range(256)])
+        for name in ("xaga_vcp_prot_tab", "rubens_vcp_prot_tab"):
+            with self.subTest(profile=name):
+                p = build.load_profile(name)
+                data = bytearray(build.patch(synthetic_atf(p), p))
+                for stub in (0x1F3F8, 0x2258):
+                    struct.pack_into("<I", data, stub, 0xD65F03C0)   # ret
+                m = build.Machine(bytes(data), b"", p)
+                mpu_calls = []
+                m.uc.hook_add(build.U.UC_HOOK_CODE,
+                              lambda uc, pc, size, _: mpu_calls.append((m.x(0), m.x(1), m.x(2)))
+                              if pc in (build.A + 0x1F3F8, build.A + 0x2258) else None)
+                cave, back = build.A + p["vcp_mpu_cave"], build.A + p["vcp_mpu_hook"] + 4
+                m.uc.reg_write(build.R.UC_ARM64_REG_SP, build.STACK + 0x10000)
+                m.x(19, 0xCAFEBABE)
+                m.x(29, 0x11223344)
+                m.x(30, build.STOP)
+                done = m.run(cave, [(cave, cave + 0x50),
+                                    (build.A + 0x1F3F8, build.A + 0x1F3FC),
+                                    (build.A + 0x2258, build.A + 0x225C)],
+                             stops={back}, budget=50000)
+                self.assertEqual(done, back)
+                self.assertEqual(m.uc.reg_read(build.R.UC_ARM64_REG_SP), build.STACK + 0x10000)
+                self.assertEqual(m.x(19), 0xCAFEBABE)
+                self.assertEqual(m.x(29), 0x11223344)
+                self.assertEqual(m.x(30), build.STOP)
+                self.assertEqual(m.x(8), build.A + 0x5B000)
+                start = (p["vcp_shm_start"] - 0x40000000) >> 12
+                end = (p["vcp_shm_end"] - 0x40000000) >> 12
+                self.assertEqual(mpu_calls[0], (start, end, 39))
+                self.assertEqual(mpu_calls[1:257], [(aid, 39, 3) for aid in range(256)])
 
 
 class VcpSyncTests(unittest.TestCase):
-    def _run_op4(self, op, x1_val, l1_init=0, l2_pre=None, budget=50000):
-        p = build.load_profile("rubens_vcp_prot_tab")
+    def _run_op4(self, op, x1_val, l1_init=0, l2_pre=None, budget=50000,
+                 profile="rubens_vcp_prot_tab"):
+        p = build.load_profile(profile)
         data = bytearray(build.patch(synthetic_atf(p), p))
         clean_stub = 0x5600
         struct.pack_into("<I", data, clean_stub, 0xD65F03C0)   # ret
         m = build.Machine(bytes(data), b"", p)
-        m.uc.mem_map(0x7CE00000, 0x10000)
-        m.uc.mem_map(0x7D000000, 0x10000)
+        l1_base, l2_base = p["vcp_pt_l1_base"], p["vcp_pt_l2_base"]
+        m.uc.mem_map(l1_base, 0x10000)
+        m.uc.mem_map(l2_base, 0x10000)
         l1_idx = (x1_val >> 32) & 0x3FFF
-        l1_ptr = 0x7CE00000 + l1_idx * 4
+        l1_ptr = l1_base + l1_idx * 4
         m.word(l1_ptr, l1_init)
         if l2_pre:
             for addr, val in l2_pre.items():
@@ -184,52 +189,63 @@ class VcpSyncTests(unittest.TestCase):
         return m, done, clean_calls, l1_ptr
 
     def test_op_passthrough_and_out_of_range(self):
-        p = build.load_profile("rubens_vcp_prot_tab")
-        m_le3, done_le3, calls_le3, _ = self._run_op4(1, 0)
-        self.assertEqual(done_le3, build.A + p["vcp_sync_hook"] + 4)
-        self.assertEqual(m_le3.x(30), build.STOP)
-        self.assertEqual(calls_le3, [])
-        m_gt4, done_gt4, calls_gt4, _ = self._run_op4(5, 0)
-        self.assertEqual(done_gt4, build.A + 0x290C0)
-        self.assertEqual(m_gt4.x(30), build.STOP)
-        self.assertEqual(calls_gt4, [])
+        for name in ("xaga_vcp_prot_tab", "rubens_vcp_prot_tab"):
+            with self.subTest(profile=name):
+                p = build.load_profile(name)
+                m_le3, done_le3, calls_le3, _ = self._run_op4(1, 0, profile=name)
+                self.assertEqual(done_le3, build.A + p["vcp_sync_hook"] + 4)
+                self.assertEqual(m_le3.x(30), build.STOP)
+                self.assertEqual(calls_le3, [])
+                m_gt4, done_gt4, calls_gt4, _ = self._run_op4(5, 0, profile=name)
+                self.assertEqual(done_gt4, build.A + 0x290C0)
+                self.assertEqual(m_gt4.x(30), build.STOP)
+                self.assertEqual(calls_gt4, [])
 
     def test_op4_l1_section_write(self):
         l1_idx, pte = 5, 0x81000006
-        m, done, calls, l1_ptr = self._run_op4(4, (l1_idx << 32) | pte)
-        self.assertEqual(done, build.A + 0x291F8)
-        self.assertEqual(m.word(l1_ptr), pte)
-        self.assertEqual(calls, [(l1_ptr, 4)])
+        for name in ("xaga_vcp_prot_tab", "rubens_vcp_prot_tab"):
+            with self.subTest(profile=name):
+                m, done, calls, l1_ptr = self._run_op4(4, (l1_idx << 32) | pte,
+                                                       profile=name)
+                self.assertEqual(done, build.A + 0x291F8)
+                self.assertEqual(m.word(l1_ptr), pte)
+                self.assertEqual(calls, [(l1_ptr, 4)])
 
     def test_op4_l2_cold_and_fast_paths(self):
         l1_idx, l2_idx, pte1, pte2 = 3, 7, 0x81001002, 0x81002002
-        l2_tbl = 0x7D000000 + ((l1_idx & 0xFFF) << 12)
-        other_slot = l2_tbl + 4 * 10
         x1_cold = (1 << 63) | (l2_idx << 46) | (l1_idx << 32) | pte1
-        m, done, calls, l1_ptr = self._run_op4(
-            4, x1_cold, l1_init=0x12345678, l2_pre={other_slot: 0xDEADBEEF}
-        )
-        self.assertEqual(done, build.A + 0x291F8)
-        self.assertEqual(m.word(l1_ptr), l2_tbl | 1)
-        self.assertEqual(m.word(other_slot), 0)
-        self.assertEqual(m.word(l2_tbl + l2_idx * 4), pte1)
-        self.assertEqual(calls, [(l1_ptr, 4), (l2_tbl, 0x400), (l1_ptr, 4)])
+        for name in ("xaga_vcp_prot_tab", "rubens_vcp_prot_tab"):
+            with self.subTest(profile=name):
+                p = build.load_profile(name)
+                l2_tbl = p["vcp_pt_l2_base"] + ((l1_idx & 0xFFF) << 12)
+                other_slot = l2_tbl + 4 * 10
+                m, done, calls, l1_ptr = self._run_op4(
+                    4, x1_cold, l1_init=0x12345678, l2_pre={other_slot: 0xDEADBEEF},
+                    profile=name
+                )
+                self.assertEqual(done, build.A + 0x291F8)
+                self.assertEqual(m.word(l1_ptr), l2_tbl | 1)
+                self.assertEqual(m.word(other_slot), 0)
+                self.assertEqual(m.word(l2_tbl + l2_idx * 4), pte1)
+                self.assertEqual(calls, [(l1_ptr, 4), (l2_tbl, 0x400), (l1_ptr, 4)])
 
-        # Fast path: L1 already points to l2_tbl | 1; existing L2 entries stay intact.
-        l2_idx2 = 12
-        x1_fast = (1 << 63) | (l2_idx2 << 46) | (l1_idx << 32) | pte2
-        m2, done2, calls2, _ = self._run_op4(
-            4, x1_fast, l1_init=l2_tbl | 1, l2_pre={l2_tbl + l2_idx * 4: pte1}
-        )
-        self.assertEqual(done2, build.A + 0x291F8)
-        self.assertEqual(m2.word(l2_tbl + l2_idx * 4), pte1)
-        self.assertEqual(m2.word(l2_tbl + l2_idx2 * 4), pte2)
-        self.assertEqual(calls2, [(l2_tbl + l2_idx2 * 4, 4)])
+                # Fast path: L1 already points to l2_tbl | 1; existing L2 entries stay intact.
+                l2_idx2 = 12
+                x1_fast = (1 << 63) | (l2_idx2 << 46) | (l1_idx << 32) | pte2
+                m2, done2, calls2, _ = self._run_op4(
+                    4, x1_fast, l1_init=l2_tbl | 1,
+                    l2_pre={l2_tbl + l2_idx * 4: pte1}, profile=name
+                )
+                self.assertEqual(done2, build.A + 0x291F8)
+                self.assertEqual(m2.word(l2_tbl + l2_idx * 4), pte1)
+                self.assertEqual(m2.word(l2_tbl + l2_idx2 * 4), pte2)
+                self.assertEqual(calls2, [(l2_tbl + l2_idx2 * 4, 4)])
 
 
 class SyntheticExecutionTests(unittest.TestCase):
     def test_getter_does_not_clean_arbitrary_x0(self):
-        for name in ("yunluo", "peral", "xaga", "rubens_vcp_prot_tab"):
+        for name in ("yunluo", "peral", "xaga", "xaga_vcp_prot_tab",
+                     "rubens_vcp_prot_tab"):
             p = build.load_profile(name)
             data = build.patch(synthetic_atf(p), p)
             m = build.Machine(data, b"", p)
@@ -239,7 +255,8 @@ class SyntheticExecutionTests(unittest.TestCase):
             self.assertEqual(m.events, [])
 
     def test_callback_synchronizes_and_preserves_abi(self):
-        for name in ("yunluo", "peral", "xaga", "rubens_vcp_prot_tab"):
+        for name in ("yunluo", "peral", "xaga", "xaga_vcp_prot_tab",
+                     "rubens_vcp_prot_tab"):
             with self.subTest(profile=name):
                 p = build.load_profile(name)
                 data = build.patch(synthetic_atf(p), p)
